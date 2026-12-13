@@ -78,7 +78,13 @@ func ResolveCountry(r *http.Request, cfg GeoConfig) GeoResult {
 				continue
 			}
 			// Some proxies emit comma-separated values; inspect first non-empty token.
-			first := strings.Split(raw, ",")[0]
+			var first string
+			for token := range strings.SplitSeq(raw, ",") {
+				if token = strings.TrimSpace(token); token != "" {
+					first = token
+					break
+				}
+			}
 			if code := NormalizeCountryCode(first); code != "" {
 				return GeoResult{
 					Code:   code,

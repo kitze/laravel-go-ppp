@@ -50,12 +50,50 @@ type CORSConfig struct {
 
 // Response is the JSON payload served by the PPP endpoint.
 type Response struct {
-	CountryCode string `json:"countryCode,omitempty"`
-	CountryName string `json:"countryName,omitempty"`
-	Flag        string `json:"flag,omitempty"`
-	Discount    int    `json:"discount"`
-	RawDiscount int    `json:"rawDiscount,omitempty"`
-	DiscountID  string `json:"discountId,omitempty"`
+	CountryCode        string `json:"countryCode,omitempty"`
+	CountryName        string `json:"countryName,omitempty"`
+	Flag               string `json:"flag,omitempty"`
+	Discount           int    `json:"discount"`
+	RawDiscount        int    `json:"rawDiscount,omitempty"`
+	DiscountID         string `json:"discountId,omitempty"`
+	includeRawDiscount bool
+}
+
+// MarshalJSON encodes Response, preserving a zero-valued rawDiscount field when
+// Config.IncludeRawDiscount was explicitly enabled.
+func (r Response) MarshalJSON() ([]byte, error) {
+	if r.includeRawDiscount || r.RawDiscount != 0 {
+		type withRaw struct {
+			CountryCode string `json:"countryCode,omitempty"`
+			CountryName string `json:"countryName,omitempty"`
+			Flag        string `json:"flag,omitempty"`
+			Discount    int    `json:"discount"`
+			RawDiscount int    `json:"rawDiscount"`
+			DiscountID  string `json:"discountId,omitempty"`
+		}
+		return json.Marshal(withRaw{
+			CountryCode: r.CountryCode,
+			CountryName: r.CountryName,
+			Flag:        r.Flag,
+			Discount:    r.Discount,
+			RawDiscount: r.RawDiscount,
+			DiscountID:  r.DiscountID,
+		})
+	}
+	type withoutRaw struct {
+		CountryCode string `json:"countryCode,omitempty"`
+		CountryName string `json:"countryName,omitempty"`
+		Flag        string `json:"flag,omitempty"`
+		Discount    int    `json:"discount"`
+		DiscountID  string `json:"discountId,omitempty"`
+	}
+	return json.Marshal(withoutRaw{
+		CountryCode: r.CountryCode,
+		CountryName: r.CountryName,
+		Flag:        r.Flag,
+		Discount:    r.Discount,
+		DiscountID:  r.DiscountID,
+	})
 }
 
 // ResolveCORSOrigin returns the Access-Control-Allow-Origin value for origin, or "" if denied.
@@ -239,6 +277,7 @@ func EvaluateRequest(cfg Config, r *http.Request) Response {
 	}
 	if cfg.IncludeRawDiscount {
 		resp.RawDiscount = rawDiscount
+		resp.includeRawDiscount = true
 	}
 	return resp
 }
@@ -246,6 +285,7 @@ func EvaluateRequest(cfg Config, r *http.Request) Response {
 // NewHTTPHandler returns a CORS-hardened net/http handler serving GET/HEAD/OPTIONS
 // PPP discount lookups.
 func NewHTTPHandler(cfg Config) http.Handler {
+	cfg = cloneConfig(cfg)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		preflight := strings.EqualFold(r.Method, http.MethodOptions)
 		hdrs := buildPPPHeaders(cfg, r, preflight)
@@ -282,6 +322,7 @@ func NewHTTPHandler(cfg Config) http.Handler {
 // NewWebHandler returns a CORS-hardened Laravel for Go web.Handler serving
 // GET/HEAD/OPTIONS PPP discount lookups.
 func NewWebHandler(cfg Config) web.Handler {
+	cfg = cloneConfig(cfg)
 	return func(r *web.Request) *web.Response {
 		var httpReq *http.Request
 		if r != nil {

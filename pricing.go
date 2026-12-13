@@ -45,7 +45,8 @@ func CalculateCharmCents(baseAmountCents, discountPercent int, minPriceCents ...
 		return minCents
 	}
 
-	rawDollars := int(math.Floor((float64(baseAmountCents) / 100.0) * (float64(100-discountPercent) / 100.0)))
+	keep := 100 - discountPercent
+	rawDollars := (baseAmountCents/10000)*keep + (baseAmountCents%10000)*keep/10000
 	charmDollars := rawDollars
 	if rawDollars > 5 && rawDollars%10 == 0 {
 		charmDollars = rawDollars - 1
@@ -92,7 +93,7 @@ func CharmRound99Cents(amountCents int, minPriceCents ...int) int {
 	if amountCents <= 0 {
 		return minCents
 	}
-	k := int(math.Round(float64(amountCents+1) / 100.0))
+	k := amountCents/100 + (amountCents%100+51)/100
 	if k < 1 {
 		k = 1
 	}
@@ -121,7 +122,8 @@ func CalculateCharm99Cents(baseAmountCents, discountPercent int, minPriceCents .
 		return minCents
 	}
 
-	rawCents := int(math.Round(float64(baseAmountCents) * float64(100-discountPercent) / 100.0))
+	keep := 100 - discountPercent
+	rawCents := (baseAmountCents/100)*keep + ((baseAmountCents%100)*keep+50)/100
 	cents := CharmRound99Cents(rawCents, minCents)
 	if cents > baseAmountCents {
 		return baseAmountCents
@@ -131,20 +133,16 @@ func CalculateCharm99Cents(baseAmountCents, discountPercent int, minPriceCents .
 
 // FormatUSD formats an integer cent value as "$19" (whole dollars) or "$19.99".
 func FormatUSD(amountCents int) string {
-	neg := amountCents < 0
-	if neg {
-		amountCents = -amountCents
+	sign := ""
+	magnitude := uint(amountCents)
+	if amountCents < 0 {
+		sign = "-"
+		magnitude = uint(-(amountCents + 1)) + 1
 	}
-	var out string
-	if amountCents%100 == 0 {
-		out = fmt.Sprintf("$%d", amountCents/100)
-	} else {
-		out = fmt.Sprintf("$%.2f", float64(amountCents)/100.0)
+	if magnitude%100 == 0 {
+		return fmt.Sprintf("%s$%d", sign, magnitude/100)
 	}
-	if neg {
-		return "-" + out
-	}
-	return out
+	return fmt.Sprintf("%s$%d.%02d", sign, magnitude/100, magnitude%100)
 }
 
 // SeatTier defines a volume seat discount bracket (inclusive [Min, Max]).
@@ -163,7 +161,7 @@ var DefaultSeatTiers = []SeatTier{
 	{Min: 51, Max: math.MaxInt, Discount: 20},
 }
 
-// SeatDiscountPercent returns the volume seat discount percentage for seats.
+// SeatDiscountPercent returns the volume seat discount percentage for seats (clamped to 0..99).
 // When tiers is omitted, DefaultSeatTiers is used.
 func SeatDiscountPercent(seats int, tiers ...SeatTier) int {
 	if seats <= 0 {
@@ -174,12 +172,18 @@ func SeatDiscountPercent(seats int, tiers ...SeatTier) int {
 		list = DefaultSeatTiers
 	}
 	for _, t := range list {
+		if t.Min < 0 || t.Max < 0 {
+			continue
+		}
 		maxSeats := t.Max
-		if maxSeats <= 0 {
+		if maxSeats == 0 {
 			maxSeats = math.MaxInt
 		}
+		if t.Min > maxSeats {
+			continue
+		}
 		if seats >= t.Min && seats <= maxSeats {
-			return t.Discount
+			return min(99, max(0, t.Discount))
 		}
 	}
 	return 0
@@ -212,6 +216,20 @@ func roundUSD(amount float64) float64 {
 	return math.Round(amount*100.0) / 100.0
 }
 
+func percentOf(cents, percent int64) int64 {
+	return (cents/100)*percent + ((cents%100)*percent+50)/100
+}
+
+func mulInt64Saturating(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
 // CalculatePrice computes display pricing with optional volume seat tiers and
 // PPP country discount (clamped to 0..99).
 func CalculatePrice(in PriceInput) PriceBreakdown {
@@ -223,30 +241,33 @@ func CalculatePrice(in PriceInput) PriceBreakdown {
 	if seats <= 0 {
 		seats = 1
 	}
-	seatDisc := SeatDiscountPercent(seats, in.SeatTiers...)
-	cDisc := in.CountryDiscount
-	if cDisc < 0 {
-		cDisc = 0
-	}
-	if cDisc > 99 {
-		cDisc = 99
+	seatDisc := min(99, max(0, SeatDiscountPercent(seats, in.SeatTiers...)))
+	cDisc := min(99, max(0, in.CountryDiscount))
+
+	baseCentsFloat := math.Round(baseUnit * 100.0)
+	var baseCents int64
+	if baseCentsFloat >= float64(math.MaxInt64) {
+		baseCents = math.MaxInt64
+	} else if baseCentsFloat > 0 {
+		baseCents = int64(baseCentsFloat)
 	}
 
-	tierUnitCents := math.Round(baseUnit * 100.0 * (1.0 - float64(seatDisc)/100.0))
-	subtotalCents := tierUnitCents * float64(seats)
-	discountCents := math.Round(subtotalCents * (float64(cDisc) / 100.0))
-	netCents := math.Max(0, subtotalCents-discountCents)
+	tierUnitCents := percentOf(baseCents, int64(100-seatDisc))
+	subtotalCents := mulInt64Saturating(tierUnitCents, int64(seats))
+	discountCents := percentOf(subtotalCents, int64(cDisc))
+	netCents := max(int64(0), subtotalCents-discountCents)
+	grossCents := mulInt64Saturating(baseCents, int64(seats))
 
 	return PriceBreakdown{
-		Amount:               roundUSD(netCents / 100.0),
+		Amount:               float64(netCents) / 100.0,
 		BaseUnitAmount:       baseUnit,
 		Cadence:              in.Cadence,
 		CadenceLabel:         in.CadenceLabel,
 		CountryDiscount:      cDisc,
-		PriceWithoutDiscount: roundUSD(baseUnit * float64(seats)),
+		PriceWithoutDiscount: float64(grossCents) / 100.0,
 		SeatDiscount:         seatDisc,
 		Seats:                seats,
-		UnitAmount:           roundUSD(netCents / 100.0 / float64(seats)),
+		UnitAmount:           roundUSD(float64(netCents) / 100.0 / float64(seats)),
 	}
 }
 

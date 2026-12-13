@@ -7,7 +7,9 @@ package ppp
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	laravel "go.laravel.com"
@@ -42,6 +44,10 @@ type Config struct {
 
 	// SnapPolar enables discount tier snapping (defaults to true whenever PolarDiscountIDs is non-empty).
 	SnapPolar bool
+
+	// DisableSnapPolar explicitly disables Polar discount tier snapping even when
+	// PolarDiscountIDs or SnapOptions are configured (set automatically when PPP_SNAP_POLAR=false).
+	DisableSnapPolar bool
 
 	// SnapOptions configures bucket step, explicit tiers, min/max clamps, and rounding mode.
 	SnapOptions *SnapOptions
@@ -101,7 +107,30 @@ func (c Config) rawDiscountForCountry(countryCode string) int {
 }
 
 func (c Config) shouldSnapPolar() bool {
+	if c.DisableSnapPolar {
+		return false
+	}
 	return c.SnapPolar || len(c.PolarDiscountIDs) > 0 || c.SnapOptions != nil
+}
+
+func cloneConfig(c Config) Config {
+	out := c
+	out.PolarDiscountIDs = maps.Clone(c.PolarDiscountIDs)
+	if c.FormulaOptions != nil {
+		fo := *c.FormulaOptions
+		out.FormulaOptions = &fo
+	}
+	if c.SnapOptions != nil {
+		so := *c.SnapOptions
+		so.Tiers = slices.Clone(c.SnapOptions.Tiers)
+		out.SnapOptions = &so
+	}
+	out.Geo.Headers = slices.Clone(c.Geo.Headers)
+	out.Geo.QueryParams = slices.Clone(c.Geo.QueryParams)
+	out.CORS.AllowedOrigins = slices.Clone(c.CORS.AllowedOrigins)
+	out.CORS.AllowMethods = slices.Clone(c.CORS.AllowMethods)
+	out.CORS.AllowHeaders = slices.Clone(c.CORS.AllowHeaders)
+	return out
 }
 
 func (c Config) effectiveSnapOptions() SnapOptions {
@@ -139,11 +168,22 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		}
 	}
 
-	polarIDs := ParseDiscountIDs(env.String("POLAR_PPP_DISCOUNT_IDS", ""))
+	polarIDs, err := ParseDiscountIDsStrict(env.String("POLAR_PPP_DISCOUNT_IDS", ""))
+	if err != nil {
+		return fmt.Errorf("ppp: invalid POLAR_PPP_DISCOUNT_IDS: %w", err)
+	}
 	strategyRaw := strings.ToLower(strings.TrimSpace(env.String("PPP_STRATEGY", string(StrategyFactor))))
 	strategy := Strategy(strategyRaw)
 	if strategy == "" {
 		strategy = StrategyFactor
+	}
+
+	rawSnapPolar := strings.TrimSpace(env.String("PPP_SNAP_POLAR", ""))
+	snapPolar := len(polarIDs) > 0
+	disableSnapPolar := false
+	if rawSnapPolar != "" {
+		snapPolar = env.Bool("PPP_SNAP_POLAR", len(polarIDs) > 0)
+		disableSnapPolar = !snapPolar
 	}
 
 	cfg := Config{
@@ -151,7 +191,8 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		MountRoute:       env.Bool("PPP_MOUNT_ROUTE", true),
 		RoutePath:        env.String("PPP_ROUTE_PATH", DefaultRoutePath),
 		Strategy:         strategy,
-		SnapPolar:        env.Bool("PPP_SNAP_POLAR", len(polarIDs) > 0),
+		SnapPolar:        snapPolar,
+		DisableSnapPolar: disableSnapPolar,
 		PolarDiscountIDs: polarIDs,
 		CacheControl:     env.String("PPP_CACHE_CONTROL", DefaultCacheControl),
 		Geo: GeoConfig{
@@ -166,10 +207,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		},
 	}
 
+	snapBefore := cfg.SnapPolar
+	disableBefore := cfg.DisableSnapPolar
 	for _, fn := range p.configure {
 		if fn != nil {
 			fn(&cfg)
 		}
+	}
+	if cfg.DisableSnapPolar == disableBefore && cfg.SnapPolar != snapBefore {
+		cfg.DisableSnapPolar = !cfg.SnapPolar
 	}
 
 	if cfg.Strategy != "" && cfg.Strategy != StrategyFactor && cfg.Strategy != StrategyRegionalTiers {
@@ -180,7 +226,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		return err
 	}
 	cfg.RoutePath = routePath
-	p.cfg = cfg
+	p.cfg = cloneConfig(cfg)
 
 	app.Services(p)
 
@@ -198,8 +244,8 @@ func From(ctx context.Context) *Package {
 	return laravel.ServicesOf[*Package](ctx)
 }
 
-// Config returns the active PPP configuration.
-func (p *Package) Config() Config { return p.cfg }
+// Config returns a deep-copied snapshot of the active PPP configuration.
+func (p *Package) Config() Config { return cloneConfig(p.cfg) }
 
 // ResolveCountry resolves the visitor's country code from r using the package GeoConfig.
 func (p *Package) ResolveCountry(r *http.Request) GeoResult {

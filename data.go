@@ -34,10 +34,14 @@ func init() {
 }
 
 // NormalizeCountryCode trims and uppercases raw, returning a valid ISO-3166 alpha-2
-// country code or "" for invalid, empty, unknown (XX/ZZ), or Tor/proxy (T1) sentinels.
+// country code recognized by the embedded country catalog or "" for invalid, empty,
+// unassigned, unknown (XX/ZZ), or Tor/proxy (T1) sentinels.
 func NormalizeCountryCode(raw string) string {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
 	if !isoCountryPattern.MatchString(upper) || upper == "XX" || upper == "T1" || upper == "ZZ" {
+		return ""
+	}
+	if _, ok := countryIndex[upper]; !ok {
 		return ""
 	}
 	return upper

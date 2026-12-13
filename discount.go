@@ -2,6 +2,8 @@ package ppp
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"sort"
 	"strconv"
@@ -76,11 +78,11 @@ func FactorToDiscountWithOptions(pppFactor float64, opts FormulaOptions) int {
 		maxDisc = 99
 	}
 	noDiscount := opts.NoDiscountFactor
-	if noDiscount <= 0 {
+	if noDiscount <= 0 || math.IsNaN(noDiscount) || math.IsInf(noDiscount, 0) {
 		noDiscount = DefaultNoDiscountFactor
 	}
 	divisor := opts.Divisor
-	if divisor <= 0 {
+	if divisor <= 0 || math.IsNaN(divisor) || math.IsInf(divisor, 0) {
 		divisor = DefaultFactorDivisor
 	}
 
@@ -181,7 +183,7 @@ func SnapDiscount(rawDiscount int, opts SnapOptions) int {
 		mode = SnapNearest
 	}
 	maxClamp := opts.Max
-	if maxClamp > 99 {
+	if maxClamp <= 0 || maxClamp > 99 {
 		maxClamp = 99
 	}
 
@@ -193,20 +195,43 @@ func SnapDiscount(rawDiscount int, opts SnapOptions) int {
 		if step <= 0 {
 			step = DefaultPolarBucketStep
 		}
-		switch mode {
-		case SnapFloor:
-			snapped = (rawDiscount / step) * step
-		case SnapCeil:
-			snapped = ((rawDiscount + step - 1) / step) * step
-		default:
-			snapped = int(math.Round(float64(rawDiscount)/float64(step))) * step
+		q := rawDiscount / step
+		r := rawDiscount % step
+		maxQ := maxClamp / step
+		if q > maxQ {
+			snapped = maxClamp
+		} else {
+			switch mode {
+			case SnapFloor:
+				snapped = q * step
+			case SnapCeil:
+				if r > 0 {
+					if q >= maxQ {
+						snapped = maxClamp
+					} else {
+						snapped = (q + 1) * step
+					}
+				} else {
+					snapped = q * step
+				}
+			default:
+				if r >= step-r {
+					if q >= maxQ {
+						snapped = maxClamp
+					} else {
+						snapped = (q + 1) * step
+					}
+				} else {
+					snapped = q * step
+				}
+			}
 		}
 	}
 
 	if opts.Min > 0 && snapped < opts.Min {
 		return 0
 	}
-	if maxClamp > 0 && snapped > maxClamp {
+	if snapped > maxClamp {
 		// If explicit tiers were given, pick the highest tier <= maxClamp.
 		if len(opts.Tiers) > 0 {
 			best := 0
@@ -290,44 +315,187 @@ func SnapDiscountForPolar(rawDiscount int) int {
 	return SnapDiscount(rawDiscount, DefaultPolarSnapOptions())
 }
 
+// ParseDiscountIDsStrict parses and validates a JSON object mapping discount
+// percentages ("1".."99") to non-empty provider discount/coupon IDs. Empty
+// input returns an empty map and nil error; malformed JSON, non-string values,
+// out-of-range percentages, or duplicate/conflicting canonical percentages
+// return an error.
+func ParseDiscountIDsStrict(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return map[string]string{}, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid json: %w", err)
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+
+	out := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("invalid object key: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string key")
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return nil, fmt.Errorf("invalid value for key %q: %w", key, err)
+		}
+		if len(rawVal) == 0 || rawVal[0] != '"' {
+			return nil, fmt.Errorf("value for key %q must be a string", key)
+		}
+		var val string
+		if err := json.Unmarshal(rawVal, &val); err != nil {
+			return nil, fmt.Errorf("invalid string value for key %q: %w", key, err)
+		}
+		ck := strings.TrimSpace(key)
+		cv := strings.TrimSpace(val)
+		if cv == "" {
+			return nil, fmt.Errorf("empty discount ID for key %q", key)
+		}
+		n, err := strconv.Atoi(ck)
+		if err != nil || n < 1 || n > 99 {
+			return nil, fmt.Errorf("invalid discount percentage key %q (must be 1..99)", key)
+		}
+		canon := strconv.Itoa(n)
+		if _, dup := out[canon]; dup {
+			return nil, fmt.Errorf("duplicate or conflicting discount percentage key %q (canonical %q)", key, canon)
+		}
+		out[canon] = cv
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("unterminated JSON object: %w", err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, fmt.Errorf("expected closing '}'")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing data after JSON object")
+	}
+	return out, nil
+}
+
 // ParseDiscountIDs parses a JSON object mapping discount percentages (e.g. "15", "30", "60")
-// to provider discount/coupon IDs (such as Polar discount IDs). Invalid or empty input returns
-// an empty non-nil map.
+// to provider discount/coupon IDs (such as Polar discount IDs). Valid numeric percentage keys
+// (1..99) are canonicalized (e.g. "030" -> "30"). Invalid or empty input returns an empty non-nil map.
 func ParseDiscountIDs(raw string) map[string]string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return map[string]string{}
 	}
-	var m map[string]string
-	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return map[string]string{}
 	}
-	out := make(map[string]string, len(m))
-	for k, v := range m {
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return map[string]string{}
+	}
+
+	out := make(map[string]string)
+	exact := make(map[string]bool)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return map[string]string{}
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return map[string]string{}
+		}
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return map[string]string{}
+		}
+		if len(rawVal) == 0 || rawVal[0] != '"' {
+			return map[string]string{}
+		}
+		var val string
+		if err := json.Unmarshal(rawVal, &val); err != nil {
+			return map[string]string{}
+		}
+		ck := strings.TrimSpace(key)
+		cv := strings.TrimSpace(val)
+		if ck == "" || cv == "" {
+			continue
+		}
+		n, err := strconv.Atoi(ck)
+		if err != nil || n < 1 || n > 99 {
+			continue
+		}
+		canon := strconv.Itoa(n)
+		isExact := ck == canon
+		if _, exists := out[canon]; !exists || (isExact && !exact[canon]) {
+			out[canon] = cv
+			exact[canon] = isExact
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return map[string]string{}
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return map[string]string{}
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return map[string]string{}
+	}
+	return out
+}
+
+// canonicalizeDiscountIDs normalizes percentage keys (1..99) in a directly supplied
+// map to canonical decimal strings deterministically, preferring exact canonical keys.
+func canonicalizeDiscountIDs(discountIDs map[string]string) map[string]string {
+	if len(discountIDs) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(discountIDs))
+	for k := range discountIDs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make(map[string]string, len(discountIDs))
+	exact := make(map[string]bool, len(discountIDs))
+	for _, k := range keys {
+		cv := strings.TrimSpace(discountIDs[k])
+		if cv == "" {
+			continue
+		}
 		ck := strings.TrimSpace(k)
-		cv := strings.TrimSpace(v)
-		if ck != "" && cv != "" {
-			out[ck] = cv
+		n, err := strconv.Atoi(ck)
+		if err != nil || n < 1 || n > 99 {
+			continue
+		}
+		canon := strconv.Itoa(n)
+		isExact := ck == canon
+		if _, exists := out[canon]; !exists || (isExact && !exact[canon]) {
+			out[canon] = cv
+			exact[canon] = isExact
 		}
 	}
 	return out
 }
 
-// DiscountIDTiers extracts the sorted positive integer discount percentages
+// DiscountIDTiers extracts the sorted unique positive integer discount percentages
 // present in a discountIDs map (ignoring non-numeric keys or empty IDs).
 func DiscountIDTiers(discountIDs map[string]string) []int {
-	if len(discountIDs) == 0 {
+	canon := canonicalizeDiscountIDs(discountIDs)
+	if len(canon) == 0 {
 		return nil
 	}
-	tiers := make([]int, 0, len(discountIDs))
-	for k, v := range discountIDs {
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		n, err := strconv.Atoi(strings.TrimSpace(k))
-		if err != nil || n <= 0 || n > 99 {
-			continue
-		}
+	tiers := make([]int, 0, len(canon))
+	for k := range canon {
+		n, _ := strconv.Atoi(k)
 		tiers = append(tiers, n)
 	}
 	sort.Ints(tiers)
@@ -349,11 +517,12 @@ func ResolvePolarDiscount(rawDiscount int, discountIDs map[string]string, opts .
 	if len(opts) > 0 {
 		snapOpts = opts[0]
 	}
+	canon := canonicalizeDiscountIDs(discountIDs)
 	bucket := SnapDiscount(rawDiscount, snapOpts)
-	if bucket <= 0 || len(discountIDs) == 0 {
+	if bucket <= 0 || len(canon) == 0 {
 		return ResolvedDiscount{RawPercent: max(0, rawDiscount)}
 	}
-	id := strings.TrimSpace(discountIDs[strconv.Itoa(bucket)])
+	id := canon[strconv.Itoa(bucket)]
 	if id == "" {
 		return ResolvedDiscount{RawPercent: max(0, rawDiscount)}
 	}
